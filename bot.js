@@ -35,10 +35,6 @@ const CONFIG = {
 
 const CURRENT_CATEGORY = 2;
 const FUTURE_CATEGORY = 3;
-const REFRESH_CALLBACK = 'refresh_outages';
-const REFRESH_KEYBOARD = {
-  inline_keyboard: [[{ text: '🔄 Проверить отключения сейчас', callback_data: REFRESH_CALLBACK }]],
-};
 const REQUIRED_FIELDS = [
   'address', 'geocoded_address', 'district_name', 'system_id', 'type_id',
   'start_date', 'end_date', 'description', 'time_category'
@@ -528,8 +524,6 @@ async function sendEvent(event, isUpdate) {
       text: messages[index],
       parse_mode: 'HTML',
       disable_web_page_preview: true,
-      // Кнопка добавляется к первой части уведомления о событии.
-      ...(index === 0 ? { reply_markup: REFRESH_KEYBOARD } : {}),
     });
     // Small delay reduces the risk of Telegram rate limits on large address lists.
     await new Promise(resolve => setTimeout(resolve, 350));
@@ -565,14 +559,12 @@ async function sendCurrentSnapshot(chatId) {
     text: header,
     parse_mode: 'HTML',
     disable_web_page_preview: true,
-    reply_markup: REFRESH_KEYBOARD,
   });
 
   if (!events.length) {
     await telegramRequest('sendMessage', {
       chat_id: chatId,
       text: 'На карте сейчас нет текущих или будущих отключений по выбранному району.',
-      reply_markup: REFRESH_KEYBOARD,
     });
     log('Принудительная проверка завершена: отключений не найдено.');
     return;
@@ -594,35 +586,24 @@ async function sendCurrentSnapshot(chatId) {
   log(`Принудительная проверка завершена: текущих ${current.length}, будущих ${future.length}.`);
 }
 
-async function handleTelegramUpdate(update) {
-  const callback = update.callback_query;
-  if (callback && callback.data === REFRESH_CALLBACK) {
-    const chatId = callback.message?.chat?.id;
-    await telegramRequest('answerCallbackQuery', {
-      callback_query_id: callback.id,
-      text: 'Запрашиваю актуальные данные карты…',
-    });
-    if (chatId === undefined || String(chatId) !== String(CONFIG.chatId)) {
-      log('Нажатие кнопки из чата, отличного от настроенного TELEGRAM_CHAT_ID, проигнорировано.');
-      return;
-    }
-    try {
-      await sendCurrentSnapshot(chatId);
-    } catch (error) {
-      log('ОШИБКА принудительной проверки:', error.message);
-      await telegramRequest('sendMessage', {
-        chat_id: chatId,
-        text: `Не удалось получить актуальные отключения: ${error.message}`,
-        reply_markup: REFRESH_KEYBOARD,
-      });
-    }
-    return;
-  }
+async function configureBotCommands() {
+  await telegramRequest('setMyCommands', {
+    commands: [
+      { command: 'check', description: 'Проверить текущие и будущие отключения' },
+    ],
+  });
+  log('В меню Telegram добавлена команда /check.');
+}
 
+async function handleTelegramUpdate(update) {
   const message = update.message;
-  const text = String(message?.text || '').trim().toLowerCase();
-  if (message?.chat && (text === '/now' || text.startsWith('/now@') || text === '/start' || text.startsWith('/start@'))) {
-    if (String(message.chat.id) !== String(CONFIG.chatId)) return;
+  const rawText = String(message?.text || '').trim();
+  if (!message?.chat || !rawText.startsWith('/')) return;
+
+  const command = rawText.split(/\s+/, 1)[0].split('@', 1)[0].toLowerCase();
+  if (String(message.chat.id) !== String(CONFIG.chatId)) return;
+
+  if (command === '/check' || command === '/now') {
     try {
       await sendCurrentSnapshot(message.chat.id);
     } catch (error) {
@@ -630,22 +611,26 @@ async function handleTelegramUpdate(update) {
       await telegramRequest('sendMessage', {
         chat_id: message.chat.id,
         text: `Не удалось получить актуальные отключения: ${error.message}`,
-        reply_markup: REFRESH_KEYBOARD,
       });
     }
+  } else if (command === '/start') {
+    await telegramRequest('sendMessage', {
+      chat_id: message.chat.id,
+      text: 'Чтобы получить актуальную статистику и список отключений, выберите команду Check в меню Telegram или отправьте /check.',
+    });
   }
 }
 
 async function pollTelegramUpdates() {
   let offset = 0;
-  log('Включено ожидание нажатий кнопки в Telegram.');
+  log('Включено ожидание команды /check в Telegram.');
 
   while (true) {
     try {
       const updates = await telegramRequest('getUpdates', {
         offset,
         timeout: 20,
-        allowed_updates: ['message', 'callback_query'],
+        allowed_updates: ['message'],
       });
       for (const update of updates) {
         offset = Math.max(offset, Number(update.update_id) + 1);
@@ -793,6 +778,7 @@ async function main() {
     throw new Error('INITIAL_SNAPSHOT_MODE должен быть send или baseline.');
   }
 
+  await configureBotCommands();
   log(`Бот запущен. Проверка карты каждые ${CONFIG.pollMinutes} мин.; район: ${CONFIG.district}.`);
   let busy = false;
 
@@ -814,7 +800,7 @@ async function main() {
 
   await safePoll();
   setInterval(safePoll, CONFIG.pollMinutes * 60 * 1000);
-  // Отдельный цикл принимает нажатия inline-кнопки, не мешая проверке карты.
+  // Отдельный цикл принимает команды Telegram, не мешая проверке карты.
   pollTelegramUpdates().catch(error => {
     log('Критическая ошибка обработчика Telegram:', error.message);
     console.error(error);
