@@ -35,6 +35,10 @@ const CONFIG = {
 
 const CURRENT_CATEGORY = 2;
 const FUTURE_CATEGORY = 3;
+const REFRESH_CALLBACK = 'refresh_outages';
+const REFRESH_KEYBOARD = {
+  inline_keyboard: [[{ text: '🔄 Проверить отключения сейчас', callback_data: REFRESH_CALLBACK }]],
+};
 const REQUIRED_FIELDS = [
   'address', 'geocoded_address', 'district_name', 'system_id', 'type_id',
   'start_date', 'end_date', 'description', 'time_category'
@@ -299,6 +303,40 @@ function cleanAddress(value) {
   return normalizeText(value).replace(/\s*\(Советский район\)\s*$/i, '').trim();
 }
 
+// Собирает адреса одной улицы в одну строку:
+// «Ученых улица, 3, 5, 7». Если адрес не удаётся разобрать,
+// он остаётся отдельной строкой, чтобы не потерять исходные данные.
+function formatAddressLines(addresses) {
+  const streets = new Map();
+  const unparsed = [];
+
+  for (const address of addresses) {
+    const comma = address.lastIndexOf(',');
+    if (comma < 1 || comma === address.length - 1) {
+      unparsed.push(address);
+      continue;
+    }
+
+    const street = address.slice(0, comma).trim();
+    const house = address.slice(comma + 1).trim();
+    if (!street || !house) {
+      unparsed.push(address);
+      continue;
+    }
+
+    if (!streets.has(street)) streets.set(street, new Set());
+    streets.get(street).add(house);
+  }
+
+  const lines = [...streets.entries()]
+    .sort(([a], [b]) => a.localeCompare(b, 'ru'))
+    .map(([street, houses]) => `• ${street}, ${[...houses].sort((a, b) => a.localeCompare(b, 'ru', { numeric: true })).join(', ')}`);
+
+  unparsed.sort((a, b) => a.localeCompare(b, 'ru'));
+  lines.push(...unparsed.map(address => `• ${address}`));
+  return lines;
+}
+
 function makeEvents(metadata, features) {
   const groups = new Map();
   const now = Date.now();
@@ -412,7 +450,7 @@ function splitEventMessages(event, isUpdate) {
   const maxLength = 3600; // safely below Telegram's 4096-character message limit
   const intro = buildIntro(event, isUpdate);
   const addressLines = event.addresses.length
-    ? event.addresses.map(address => `• ${escapeHtml(address)}`)
+    ? formatAddressLines(event.addresses).map(line => escapeHtml(line))
     : ['Адреса в данных карты не указаны.'];
 
   const chunks = [];
@@ -426,7 +464,7 @@ function splitEventMessages(event, isUpdate) {
       ? intro.length + 2 + heading.length + 1
       : heading.length + 1;
     const available = maxLength - prefixLength;
-    const lineLength = line.length + 1;
+    const lineLength = line.length + 2;
 
     if (current.length && currentLength + lineLength > available) {
       chunks.push(current);
@@ -452,7 +490,7 @@ function splitEventMessages(event, isUpdate) {
   return chunks.map((chunk, index) => {
     const heading = `<b>Адреса (${index + 1}/${total}):</b>`;
     const prefix = index === 0 ? `${intro}\n\n${heading}` : heading;
-    const message = `${prefix}\n${chunk.join('\n')}`;
+    const message = `${prefix}\n${chunk.join('\n\n')}`;
     if (message.length > maxLength) {
       throw new Error(`Сообщение для события ${event.id} превышает безопасный лимит Telegram (${message.length} символов).`);
     }
@@ -484,15 +522,144 @@ async function telegramRequest(method, payload = {}) {
 async function sendEvent(event, isUpdate) {
   if (!CONFIG.chatId) throw new Error('Не указан TELEGRAM_CHAT_ID в файле .env. Сначала выполните node bot.js --get-chat-id.');
   const messages = splitEventMessages(event, isUpdate);
-  for (const text of messages) {
+  for (let index = 0; index < messages.length; index += 1) {
     await telegramRequest('sendMessage', {
       chat_id: CONFIG.chatId,
-      text,
+      text: messages[index],
       parse_mode: 'HTML',
       disable_web_page_preview: true,
+      // Кнопка добавляется к первой части уведомления о событии.
+      ...(index === 0 ? { reply_markup: REFRESH_KEYBOARD } : {}),
     });
     // Small delay reduces the risk of Telegram rate limits on large address lists.
     await new Promise(resolve => setTimeout(resolve, 350));
+  }
+}
+
+function formatCheckedAt(date = new Date()) {
+  return new Intl.DateTimeFormat('ru-RU', {
+    timeZone: CONFIG.timezone,
+    dateStyle: 'long',
+    timeStyle: 'short',
+  }).format(date);
+}
+
+async function sendCurrentSnapshot(chatId) {
+  log('Получен запрос на принудительное обновление отключений.');
+  const { metadata, features, expectedCount } = await getLayerData();
+  const events = makeEvents(metadata, features);
+  const current = events.filter(event => event.status === 'current');
+  const future = events.filter(event => event.status === 'future');
+
+  const header = [
+    `<b>Актуальные отключения — ${escapeHtml(CONFIG.district)}</b>`,
+    `Обновлено: ${escapeHtml(formatCheckedAt())}`,
+    '',
+    `<b>Действующие:</b> ${current.length}`,
+    `<b>Предстоящие:</b> ${future.length}`,
+    `<b>Адресных записей на карте:</b> ${expectedCount}`,
+  ].join('\n');
+
+  await telegramRequest('sendMessage', {
+    chat_id: chatId,
+    text: header,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: REFRESH_KEYBOARD,
+  });
+
+  if (!events.length) {
+    await telegramRequest('sendMessage', {
+      chat_id: chatId,
+      text: 'На карте сейчас нет текущих или будущих отключений по выбранному району.',
+      reply_markup: REFRESH_KEYBOARD,
+    });
+    log('Принудительная проверка завершена: отключений не найдено.');
+    return;
+  }
+
+  for (const event of events) {
+    const messages = splitEventMessages(event, false);
+    for (const message of messages) {
+      await telegramRequest('sendMessage', {
+        chat_id: chatId,
+        text: message,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+      });
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+
+  log(`Принудительная проверка завершена: текущих ${current.length}, будущих ${future.length}.`);
+}
+
+async function handleTelegramUpdate(update) {
+  const callback = update.callback_query;
+  if (callback && callback.data === REFRESH_CALLBACK) {
+    const chatId = callback.message?.chat?.id;
+    await telegramRequest('answerCallbackQuery', {
+      callback_query_id: callback.id,
+      text: 'Запрашиваю актуальные данные карты…',
+    });
+    if (chatId === undefined || String(chatId) !== String(CONFIG.chatId)) {
+      log('Нажатие кнопки из чата, отличного от настроенного TELEGRAM_CHAT_ID, проигнорировано.');
+      return;
+    }
+    try {
+      await sendCurrentSnapshot(chatId);
+    } catch (error) {
+      log('ОШИБКА принудительной проверки:', error.message);
+      await telegramRequest('sendMessage', {
+        chat_id: chatId,
+        text: `Не удалось получить актуальные отключения: ${error.message}`,
+        reply_markup: REFRESH_KEYBOARD,
+      });
+    }
+    return;
+  }
+
+  const message = update.message;
+  const text = String(message?.text || '').trim().toLowerCase();
+  if (message?.chat && (text === '/now' || text.startsWith('/now@') || text === '/start' || text.startsWith('/start@'))) {
+    if (String(message.chat.id) !== String(CONFIG.chatId)) return;
+    try {
+      await sendCurrentSnapshot(message.chat.id);
+    } catch (error) {
+      log('ОШИБКА принудительной проверки:', error.message);
+      await telegramRequest('sendMessage', {
+        chat_id: message.chat.id,
+        text: `Не удалось получить актуальные отключения: ${error.message}`,
+        reply_markup: REFRESH_KEYBOARD,
+      });
+    }
+  }
+}
+
+async function pollTelegramUpdates() {
+  let offset = 0;
+  log('Включено ожидание нажатий кнопки в Telegram.');
+
+  while (true) {
+    try {
+      const updates = await telegramRequest('getUpdates', {
+        offset,
+        timeout: 20,
+        allowed_updates: ['message', 'callback_query'],
+      });
+      for (const update of updates) {
+        offset = Math.max(offset, Number(update.update_id) + 1);
+        try {
+          await handleTelegramUpdate(update);
+        } catch (error) {
+          log('Ошибка обработки команды Telegram:', error.message);
+          console.error(error);
+        }
+      }
+    } catch (error) {
+      log('Ошибка получения команд Telegram:', error.message);
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
   }
 }
 
@@ -647,6 +814,11 @@ async function main() {
 
   await safePoll();
   setInterval(safePoll, CONFIG.pollMinutes * 60 * 1000);
+  // Отдельный цикл принимает нажатия inline-кнопки, не мешая проверке карты.
+  pollTelegramUpdates().catch(error => {
+    log('Критическая ошибка обработчика Telegram:', error.message);
+    console.error(error);
+  });
 
   process.on('SIGINT', () => {
     log('Получен сигнал остановки.');
